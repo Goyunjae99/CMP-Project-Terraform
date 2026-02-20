@@ -1,0 +1,25 @@
+# 복사 후 terraform.tfvars 로 저장하고 값을 채우세요.
+#
+# [AWS 인증] Terraform 실행 전에 아래 중 하나를 설정해야 합니다.
+# 1) 환경 변수 (권장 - 코드/파일에 키를 넣지 않음):
+#    set AWS_ACCESS_KEY_ID=AKIA...
+#    set AWS_SECRET_ACCESS_KEY=...
+# 2) AWS CLI: aws configure (자격증명은 ~/.aws/credentials 에 저장)
+# 3) EC2/CloudShell 등에서 IAM 역할 사용 시 별도 설정 없음
+
+aws_region   = "ap-northeast-2"
+environment = "dev"
+vpc_cidr    = "10.10.0.0/16"
+service_name = "myapp"
+
+db_user     = "adminuser"
+db_password = "Soldesk1."
+
+# 선택 (기본값 있음)
+# ec2_instance_type    = "t3.medium"
+# asg_min_size        = 1
+# asg_max_size        = 4
+# asg_desired_capacity = 2
+# rds_instance_class   = "db.t3.micro"
+# rds_allocated_storage = 20
+# rds_db_name          = "app_db"

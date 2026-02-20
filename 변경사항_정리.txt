@@ -1,0 +1,154 @@
+================================================================================
+  Terraform 프로젝트 변경 사항 정리
+  (서비스 친화화 + EC2·RDS·VPC 전용 구성)
+================================================================================
+작업 기준: 프로젝트 분석 → 리팩터링 → AWS 인증 안내
+================================================================================
+
+
+■ 1. 처음 분석에서 나온 문제점 (서비스 친화적이지 않았던 부분)
+--------------------------------------------------------------------------------
+  • 리소스 이름 하드코딩
+    - RDS: "hybrid-service-db", "main-db-subnet-group", "rds-security-group"
+    - EC2: "ec2-service-sg", "HybridServiceBrokerRole", "HybridServiceBrokerProfile"
+    → 같은 리전에 서비스 하나 더 배포 시 이름 충돌
+
+  • 변수 불일치
+    - main.tf에서 db_user를 "adminuser"로 하드코딩해 EC2에 전달
+    - variables.tf에는 var.db_user가 있는데 사용하지 않음
+
+  • 환경(dev/stage/prod) 미지원
+    - environment 변수 없음
+
+  • RDS 보안 그룹
+    - cidr_blocks = ["10.0.0.0/16"] 고정 → VPC CIDR이 다르면 잘못된 설정
+
+  • 스펙 전부 하드코딩
+    - 인스턴스 타입, ASG min/max/desired, RDS 클래스·스토리지 등 변수화 안 됨
+
+  • EC2 + Beanstalk 동시 사용
+    - 앱 서버를 EC2와 Beanstalk 둘 다 쓰는 구조로 역할이 불명확
+
+
+■ 2. 목표
+--------------------------------------------------------------------------------
+  • 테라폼 코드를 서비스 친화적으로 변경
+  • 배포 구성을 EC2 + RDS + VPC(및 ALB)만 사용하도록 단순화
+
+
+■ 3. 제거한 모듈
+--------------------------------------------------------------------------------
+  • module "vpn"     → 삭제 (EC2-RDS-VPC만 올리는 목적에 맞춤)
+  • module "beanstalk" → 삭제 (앱 서버는 EC2 ASG만 사용)
+
+
+■ 4. 루트 디렉터리 변경
+--------------------------------------------------------------------------------
+
+  [main.tf]
+  • provider "aws" 블록 추가
+    - region = var.aws_region
+    - Access Key/Secret Key는 코드에 넣지 말고 환경 변수 또는 aws configure 사용 (주석 안내)
+  • VPN, Beanstalk 모듈 호출 제거
+  • VPC, ALB, RDS, EC2 모듈만 유지
+  • 모든 모듈에 environment 인자 전달
+  • EC2에 db_user, db_name(모듈 output), 스펙 변수(instance_type, asg_*, ami_id 등) 전달
+  • RDS에 vpc_cidr, db_username, db_name, instance_class, allocated_storage 전달
+  • 하드코딩 제거: iam_instance_profile_name, db_user "adminuser" 등
+
+  [variables.tf]
+  • 추가: environment (기본값 "dev")
+  • 제거: onprem_cidr, onprem_public_ip (VPN 제거에 따른 삭제)
+  • 추가(스펙 변수):
+    - ec2_instance_type, ec2_ami_id
+    - asg_min_size, asg_max_size, asg_desired_capacity
+    - rds_instance_class, rds_allocated_storage, rds_db_name
+  • 기존: aws_region, vpc_cidr, service_name, db_user, db_password 유지
+
+  [terraform.tfvars.example] (신규)
+  • 필수/선택 변수 예시 값
+  • AWS 인증 방법 안내 (환경 변수, aws configure) 주석 포함
+
+
+■ 5. 모듈별 변경
+--------------------------------------------------------------------------------
+
+  [modules/vpc]
+  • variables.tf: environment 변수 추가 (기본값 "dev")
+  • main.tf: 모든 리소스 Name 태그에 "${var.environment}" 포함
+    예: "${var.service_name}-vpc" → "${var.service_name}-${var.environment}-vpc"
+
+  [modules/alb]
+  • variables.tf: environment 추가 (기본값 "dev")
+  • main.tf: 보안 그룹, ALB, 타겟 그룹 이름에 environment 포함
+    예: "${var.service_name}-alb-sg" → "${var.service_name}-${var.environment}-alb-sg"
+
+  [modules/rds]
+  • variables.tf: 전면 수정
+    - vpc_cidr, service_name, environment 추가
+    - db_username, db_name, instance_class, allocated_storage 추가
+  • main.tf: 전면 수정
+    - 서브넷 그룹/SG/DB identifier 이름: "${service_name}-${environment}-..." 형식
+    - RDS SG ingress: cidr_blocks = [var.vpc_cidr] (하드코딩 10.0.0.0/16 제거)
+    - db_name, username, instance_class, allocated_storage 변수 사용
+    - engine_version "15", publicly_accessible = false 등 정리
+  • outputs.tf: db_name output 추가
+
+  [modules/ec2]
+  • variables.tf: 전면 수정
+    - environment, db_name, instance_type, ami_id, asg_min/max/desired 추가
+    - iam_instance_profile_name 제거 (모듈 내부에서 생성하므로)
+  • iam.tf: 서비스·환경별 이름으로 변경
+    - Role: "HybridServiceBrokerRole" → "${service_name}-${environment}-ec2-role"
+    - Profile: "HybridServiceBrokerProfile" → "${service_name}-${environment}-ec2-profile"
+  • main.tf: 전면 수정
+    - SG 이름: "${service_name}-${environment}-eice-sg", "...-ec2-sg"
+    - Launch template: "${service_name}-${environment}-lt-"
+    - ASG 이름: "${service_name}-${environment}-asg"
+    - AMI: ami_id 비우면 data.aws_ami로 Amazon Linux 2023 최신 사용
+    - user_data: db_name 변수 사용 (hybrid_db 하드코딩 제거)
+    - EC2 SG HTTP 인바운드: cidr_blocks = [var.vpc_cidr] (VPC 내부만)
+  • outputs.tf: iam_instance_profile_name = 생성한 프로필 이름으로 출력
+
+
+■ 6. AWS 인증 관련 (코드에 넣은 것)
+--------------------------------------------------------------------------------
+  • main.tf: provider "aws" { region = var.aws_region } 만 추가
+  • Access Key / Secret Key 값이나 변수는 코드에 없음
+  • 주석으로만 "환경 변수 또는 aws configure 사용" 안내
+
+
+■ 7. 배포 시 필요한 것
+--------------------------------------------------------------------------------
+  1) AWS 인증 (택 1)
+     - 환경 변수: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+     - 또는: aws configure (자격증명 파일 사용)
+
+  2) 변수 설정
+     - terraform.tfvars.example 복사 → terraform.tfvars
+     - aws_region, vpc_cidr, service_name, db_user, db_password 필수 입력
+
+  3) 실행
+     - terraform init
+     - terraform plan
+     - terraform apply
+
+
+■ 8. 변경 후 구조 요약
+--------------------------------------------------------------------------------
+  루트
+    ├── main.tf          (provider + VPC, ALB, RDS, EC2 모듈만)
+    ├── variables.tf     (environment, 스펙 변수 포함)
+    ├── terraform.tfvars.example
+    └── modules/
+          ├── vpc        (service_name + environment 반영)
+          ├── alb        (service_name + environment 반영)
+          ├── rds        (서비스 친화적 이름·변수, vpc_cidr 사용)
+          └── ec2        (서비스 친화적 IAM/SG/이름, 스펙 변수화)
+
+  배포 결과: VPC → ALB → EC2(ASG) + RDS (Beanstalk, VPN 없음)
+
+
+================================================================================
+  끝
+================================================================================
